@@ -1,0 +1,12 @@
+node_modules
+.nyc_output
+.vscode
+*.tgz
+*.log
+coverage
+dist
+.react-router
+build
+/docs/.vitepress/cache
+/docs/.vitepress/dist
+.env

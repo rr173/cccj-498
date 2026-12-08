@@ -1,0 +1,83 @@
+# Actions are pinned to full commit SHAs; see .github/dependabot.yml for why and how they are updated.
+on:
+  push:
+    branches: [master]
+    tags-ignore: ['**']
+    paths:
+      - 'packages/dashboard/**'
+      - 'src/**'
+      - '.github/workflows/dashboard.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'packages/dashboard/**'
+      - 'src/**'
+      - '.github/workflows/dashboard.yml'
+
+name: Dashboard CI
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Node 26 bundles undici 8, which brand-checks Request getters. The site URL tests only
+    # catch a request passed where undici reads it as an init on that runtime.
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    container: node:${{ matrix.node }}
+    services:
+      postgres:
+        image: postgres
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ matrix.node }}
+        cache: npm
+        cache-dependency-path: |
+          package-lock.json
+          packages/dashboard/package-lock.json
+
+    - name: Install root dependencies
+      run: npm ci
+
+    - name: Install dashboard dependencies
+      run: npm ci
+      working-directory: packages/dashboard
+
+    - name: Typecheck
+      run: npm run typecheck
+      working-directory: packages/dashboard
+
+    - name: Frontend tests with coverage
+      run: npm run cover:frontend
+      working-directory: packages/dashboard
+
+    - name: Server tests with coverage
+      run: npm run cover:server
+      working-directory: packages/dashboard
+      env:
+        DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres
+
+    # The build is the only thing that runs `scripts/build-server.ts`, which
+    # resolves the `~pro-server` alias and so has real logic in it. Nothing above
+    # touches it: a break there would otherwise surface in `prepublishOnly`,
+    # mid-release, rather than on the pull request that caused it.
+    - name: Build
+      run: npm run build
+      working-directory: packages/dashboard

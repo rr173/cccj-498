@@ -1,0 +1,139 @@
+// Types based on or imported from pg-boss
+import type { JobWithMetadata, QueuePolicy, QueueResult as PgBossQueueResult, ScheduleKind } from 'pg-boss'
+import type { WarningTypeValue } from './utils'
+export type { JobWithMetadata, QueuePolicy, ScheduleKind }
+
+// SendOptions type from pg-boss (defined locally for compatibility)
+// Represents options for sending jobs
+export type SendOptions = Record<string, any>
+
+// ScheduleOptions type from pg-boss (defined locally for compatibility)
+export type ScheduleOptions = SendOptions & { tz?: string; key?: string; missed?: 'skip' | 'once' }
+
+// Schedule interface from pg-boss (defined locally for compatibility)
+export interface Schedule {
+  name: string;
+  key: string;
+  // `cron` carries the expression whatever its format and `kind` says which format that is, the way
+  // the schedule table stores them. Both are optional here for the same reason readyHistory is on
+  // QueueResult: the columns arrived with schema v41, and the dashboard also runs against databases
+  // that predate them, where the read leaves them undefined and the UI treats the row as cron.
+  kind?: ScheduleKind;
+  cron: string;
+  timezone: string;
+  // The job the schedule most recently created (schema v41+), or null before it has created one.
+  lastJobId?: string | null;
+  data?: object;
+  options?: SendOptions;
+}
+
+// QueueResult extends pg-boss QueueResult with dashboard-specific fields
+export interface QueueResult extends PgBossQueueResult {
+  // Dashboard-specific fields for monitoring and maintenance tracking
+  monitorOn: Date | null;
+  maintainOn: Date | null;
+  // Stats fields (declared locally so the dashboard typechecks against older
+  // installed pg-boss versions whose published types predate these columns).
+  // readyCount = queue.ready_count, the count of jobs runnable now (start_after <= now),
+  // persisted by pg-boss as GREATEST(queued - deferred, 0) since schema v32 (alongside
+  // failed_count); failedCount = failed jobs still retained in the table.
+  readyCount: number;
+  failedCount: number;
+  // Sliding window of recent ready counts (newest first) maintained by pg-boss on every monitor
+  // cycle for the dashboard sparkline. Present only on schema v35+; undefined on older databases.
+  readyHistory?: number[] | null;
+}
+
+// JobState is a union type extracted from JobWithMetadata
+export type JobState = JobWithMetadata['state']
+
+// JobResult for query results (subset of JobWithMetadata with optional detail fields)
+// Always includes: core job metadata for list views
+// Optionally includes: data, output, and additional config fields for detail views
+export type JobResult =
+  // Required fields (always queried for job lists)
+  Pick<JobWithMetadata,
+    'id' | 'name' | 'state' | 'priority' | 'retryCount' | 'retryLimit' |
+    'startAfter' | 'startedOn' | 'completedOn' | 'createdOn' | 'singletonKey'
+  > &
+  // Optional fields (only queried when needed)
+  Partial<Pick<JobWithMetadata,
+    'data' | 'output' | 'retryDelay' | 'retryBackoff' | 'keepUntil' |
+    'groupId' | 'groupTier' | 'deadLetter' | 'policy'
+  >>
+
+export type WarningType = WarningTypeValue
+
+export interface WarningResult {
+  id: number;
+  type: WarningType;
+  message: string;
+  data: unknown;
+  createdOn: Date;
+}
+
+export interface QueueStats {
+  totalDeferred: number;
+  totalQueued: number;
+  totalReady: number;
+  totalActive: number;
+  totalFailed: number;
+  totalJobs: number;
+  queueCount: number;
+}
+
+// One downsampled queue_stats bucket. capturedOn is the bucket's epoch seconds (a number, so it
+// plots directly on a uPlot time axis and serializes cleanly through loaders); the six counts are
+// the bucket aggregate (max/min/avg) of the recorded snapshots.
+export interface QueueStatsPoint {
+  capturedOn: number;
+  deferredCount: number;
+  queuedCount: number;
+  readyCount: number;
+  activeCount: number;
+  failedCount: number;
+  totalCount: number;
+}
+
+export type QueueStatsAggregate = 'max' | 'min' | 'avg'
+
+// Background async migration (BAM) status. Mirrors src/types.ts in the pg-boss core.
+export type BamStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected'
+
+export interface BamEntryResult {
+  id: string;
+  name: string;
+  version: number;
+  status: BamStatus;
+  queue: string | null;
+  table: string;
+  command: string;
+  error: string | null;
+  createdOn: Date;
+  startedOn: Date | null;
+  completedOn: Date | null;
+}
+
+export interface BamStatusSummary {
+  status: BamStatus;
+  count: number;
+  lastCreatedOn: Date;
+}
+
+// ScheduleResult extends Schedule from pg-boss with additional fields
+export interface ScheduleResult extends Schedule {
+  createdOn: Date;
+  updatedOn: Date;
+}
+
+// The subset of a database configuration that is safe to send to the browser.
+// `DatabaseConfig` in config.server.ts also carries `url`, a connection string
+// with a password in it, and that must never reach a loader payload — React
+// Router serializes those into the HTML for hydration, where anyone who can
+// load the page can read them. The schema name is not a credential and the
+// database selector displays it, so it stays.
+export interface PublicDatabase {
+  id: string;
+  name: string;
+  schema: string;
+}
