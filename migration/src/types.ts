@@ -67,6 +67,11 @@ export type ServiceErrorCode =
   | 'not-claimed'
   | 'bad-phase'
   | 'unavailable'
+  | 'job-not-completed'
+  | 'archive-conflict'
+  | 'already-archived'
+  | 'invalid-archive-request'
+  | 'archive-corrupt'
 
 export class ServiceError extends Error {
   readonly code: ServiceErrorCode
@@ -92,6 +97,10 @@ export interface CoordinatorSnapshot {
   jobs: number
   claims: number
   results: number
+  /** Result rows whose body storage has been released into the archive. */
+  archivedJobs: number
+  /** Accepted archive batches. */
+  archiveBatches: number
 }
 
 /** Runtime tunables for one side's worker, reloadable online via the config-version watcher. */
@@ -101,4 +110,71 @@ export interface WorkerRuntimeConfig {
   heartbeatMs: number
   /** Base render duration; individual jobs jitter above it, some beyond one lease. */
   renderMs: number
+}
+
+// ---------------------------------------------------------------------------
+// Result archiving
+//
+// Confirmed results accumulate in the coordinator database. Operations moves a batch of them,
+// keyed by an archive batch id, into a self-contained local directory that can be carried away and
+// opened offline (no render service, no queue/coordinator database). The coordinator keeps the
+// completion identity and metadata afterwards; only the result body (migration_results.output) is
+// released there, and stable-job-number queries still return the identical full result because the
+// coordinator transparently reads the body back from the archive.
+// ---------------------------------------------------------------------------
+
+/**
+ * One frame member as persisted in the archive log. A job appearing in a second batch stores only a
+ * reference to the batch that owns its single inline body, so shared jobs across batches never
+ * carry (or drift between) two copies.
+ */
+export type ArchiveFrameMember =
+  | { jobKey: string, result: JobResult }
+  | { jobKey: string, ref: string }
+
+/** One member of an archive batch: the stable job number plus its full confirmed result. */
+export interface ArchiveMember {
+  jobKey: string
+  result: JobResult
+}
+
+/** Acknowledgement returned when an archive batch is durably committed. */
+export interface ArchiveReceipt {
+  batchId: string
+  /** Member job keys in the batch's canonical stored order (submission order, de-duplicated). */
+  jobKeys: string[]
+  memberCount: number
+  /** Segment file holding this batch's committed frame. */
+  segment: string
+  /** Monotone position of the batch frame inside the whole log. */
+  seq: number
+  /** True when an identical request had already been committed (idempotent replay). */
+  replayed: boolean
+}
+
+/** One member as read back from an offline archive directory. */
+export interface ArchiveEntry {
+  batchId: string
+  seq: number
+  result: JobResult
+}
+
+/**
+ * Read transaction over an archive directory. It pins the committed view that existed when the
+ * transaction was opened: later batch commits and online compaction never change what it sees, and
+ * it can never observe a half-written batch. Multiple readers coexist and never block writers.
+ */
+export interface ArchiveReadTransaction {
+  /** Committed view generation this transaction pins. */
+  readonly generation: number
+  /** All committed batch ids in commit order. */
+  listBatchIds (): string[]
+  /** Full member list (stable job numbers) of one batch, in canonical order. */
+  listMembers (batchId: string): string[]
+  /** Read one member's full result. Throws 'unknown-job' for an unknown batch/job. */
+  read (batchId: string, jobKey: string): JobResult
+  /** Read every member of a batch as { jobKey, result } pairs, in canonical order. */
+  readBatch (batchId: string): ArchiveMember[]
+  /** Release the pinned view. After close() the transaction must not be used. */
+  close (): void
 }

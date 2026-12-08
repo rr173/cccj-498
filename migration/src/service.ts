@@ -2,7 +2,12 @@ import { InMemoryBroker } from './broker.ts'
 import { Coordinator } from './coordinator.ts'
 import { Ingress } from './ingress.ts'
 import { ServiceError } from './types.ts'
-import type { JobResult, RenderRequest } from './types.ts'
+import type {
+  ArchiveReadTransaction,
+  ArchiveReceipt,
+  JobResult,
+  RenderRequest
+} from './types.ts'
 
 // RenderService: the three customer-facing serving entrypoints.
 //
@@ -94,5 +99,32 @@ export class RenderService {
 
   getIngress (): Ingress {
     return this.ingress
+  }
+
+  /**
+   * Operations entrypoint: submit a set of stable job numbers under one archive batch id.
+   * All-or-nothing admission; see Coordinator.archiveBatch for the full contract.
+   */
+  async archive (batchId: string, jobKeys: string[]): Promise<ArchiveReceipt> {
+    return await this.coordinator.archiveBatch(batchId, jobKeys)
+  }
+
+  /** Open a read transaction over the portable archive directory (works fully offline). */
+  openArchive (): ArchiveReadTransaction {
+    return this.coordinator.openArchiveRead()
+  }
+
+  /** Archive index: accepted batch ids in commit order. */
+  async listArchiveBatches (): Promise<string[]> {
+    return await this.coordinator.listArchiveBatches()
+  }
+
+  /** Archive index: canonical member job keys of one batch. */
+  async getArchiveBatchMembers (batchId: string): Promise<string[]> {
+    const members = await this.coordinator.getArchiveBatchMembers(batchId)
+    if (!members) {
+      throw new ServiceError('unknown-job', `unknown archive batch ${batchId}`)
+    }
+    return members
   }
 }

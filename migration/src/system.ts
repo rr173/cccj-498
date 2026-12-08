@@ -1,4 +1,5 @@
 import { PGlite } from '@electric-sql/pglite'
+import { ArchiveStore } from './archiveStore.ts'
 import { InMemoryBroker } from './broker.ts'
 import { Coordinator } from './coordinator.ts'
 import { Ingress } from './ingress.ts'
@@ -23,6 +24,21 @@ export interface SystemOptions {
   oldWorker: WorkerRuntimeConfig
   newWorker: WorkerRuntimeConfig
   stallRate?: number
+  /**
+   * Persistent directory for the coordinator control-plane database. Omit for the default
+   * in-memory PGlite; supply a path for crash/restart scenarios that reopen the same durable state.
+   */
+  controlDataDir?: string
+  /**
+   * Portable local archive directory. When supplied, the system opens (creating if needed) the
+   * result archive and attaches it to the coordinator. The same directory can later be reopened
+   * standalone with ArchiveStore.open() and read fully offline.
+   */
+  archiveDir?: string
+  /** Size threshold for archive segment rollover / compaction tests. */
+  archiveMaxSegmentBytes?: number
+  /** Fault injection forwarded to the archive store (one-shot). */
+  archiveFaults?: { tearNextAppend?: boolean, crashBeforeManifest?: boolean }
 }
 
 const DEFAULTS = {
@@ -35,19 +51,30 @@ const DEFAULTS = {
 
 export class MigrationSystem {
   readonly broker = new InMemoryBroker()
-  readonly controlDb = new PGlite()
+  readonly controlDb: PGlite
   readonly coordinator: Coordinator
   readonly oldQueue: QueueStore
   readonly newQueue: QueueStore
   readonly ingress: Ingress
   readonly service: RenderService
   readonly workers: Record<Side, Worker>
+  /** Archive handle; null when the system was constructed without an archive directory. */
+  archive: ArchiveStore | null = null
+  private readonly archiveDir?: string
+  private readonly archiveMaxSegmentBytes?: number
+  private readonly archiveFaults?: SystemOptions['archiveFaults']
   private consumerIds: number[] = []
   private started = false
 
   constructor (options: SystemOptions) {
     const settings = { ...DEFAULTS, ...options }
+    this.controlDb = options.controlDataDir
+      ? new PGlite(options.controlDataDir)
+      : new PGlite()
     this.coordinator = new Coordinator(this.controlDb, { leaseMs: settings.leaseMs })
+    this.archiveDir = options.archiveDir
+    this.archiveMaxSegmentBytes = options.archiveMaxSegmentBytes
+    this.archiveFaults = options.archiveFaults
     this.oldQueue = new QueueStore('old', {
       queueName: settings.queueName,
       expireInSeconds: settings.expireInSeconds,
@@ -83,6 +110,16 @@ export class MigrationSystem {
   async start (): Promise<void> {
     if (this.started) return
     await this.coordinator.start()
+
+    if (this.archiveDir) {
+      this.archive = await ArchiveStore.open(this.archiveDir, {
+        maxSegmentBytes: this.archiveMaxSegmentBytes,
+        tearNextAppend: this.archiveFaults?.tearNextAppend,
+        crashBeforeManifest: this.archiveFaults?.crashBeforeManifest
+      })
+      await this.coordinator.attachArchive(this.archive)
+    }
+
     await this.oldQueue.start()
     await this.newQueue.start()
 
@@ -140,6 +177,18 @@ export class MigrationSystem {
     await this.workers[side].stop()
   }
 
+  /**
+   * Online archive log compaction: rewrites live frames into one fresh segment and reclaims
+   * superseded files once old read transactions close. Serving, queries and new archive commits
+   * stay available throughout; readers keep their pinned view.
+   */
+  async compactArchive (): Promise<{ generation: number, retiredSegments: string[] }> {
+    if (!this.archive) {
+      throw new Error('this system has no archive directory configured')
+    }
+    return await this.archive.compact()
+  }
+
   async stop (): Promise<void> {
     if (!this.started) return
     this.consumerIds.splice(0).forEach(id => this.broker.unsubscribe(id))
@@ -149,6 +198,7 @@ export class MigrationSystem {
     ])
     await this.oldQueue.stop()
     await this.newQueue.stop()
+    if (this.archive) await this.archive.close()
     await this.controlDb.close()
     this.started = false
   }
