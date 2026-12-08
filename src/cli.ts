@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 
 import { parseArgs } from 'node:util'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import Db from './db.ts'
 import * as plans from './plans.ts'
 import Contractor, { installConfig } from './contractor.ts'
 import * as migrationStore from './migrationStore.ts'
 import * as attorney from './attorney.ts'
+import * as resumePackage from './resumePackage.ts'
 import packageJson from '../package.json' with { type: 'json' }
 import type * as types from './types.ts'
 
@@ -39,6 +40,12 @@ Commands:
   plans       Output SQL plans without executing
   reindex     Rebuild bloated job indexes (REINDEX INDEX CONCURRENTLY)
   rollback    Rollback the last migration
+  resume-export
+              Export a binary resume package for unfinished chains rooted at
+              the seed jobs given with --seeds/--seeds-file/--seed, to --out
+  resume-import
+              Import a binary resume package from --in into this database;
+              prints the source queue/UUID -> target job id mapping
 
 Options:
   --help, -h              Show this help message
@@ -57,6 +64,13 @@ Options:
   --force                 Rebuild every job index, not just the bloated ones (reindex)
   --fix                   Restore a job_now() left overridden by a killed TestClock run
                           (doctor). Only run this when no instance holds a live TestClock.
+  --out <file>            Package output path (resume-export)
+  --in <file>             Package input path (resume-import)
+  --seeds <json>          Seed jobs as a JSON array of {"name","id"} or [name,id]
+                          (resume-export)
+  --seeds-file <file>     JSON file containing the --seeds array (resume-export)
+  --seed <queue>:<uuid>   One seed job; repeatable (resume-export)
+  --mapping-out <file>    Write the full import mapping JSON here (resume-import)
 
 Environment Variables:
   PGBOSS_DATABASE_URL     Full connection string
@@ -89,6 +103,8 @@ Examples:
   pg-boss migrate --backend cockroachdb --connection-string postgres://root@localhost:26257/db
   pg-boss version
   PGBOSS_DATABASE_URL=postgres://localhost/mydb pg-boss migrate
+  pg-boss resume-export --schema pgboss --seed render:749bde6b-504e-4890-b182-bf8ca45ce899 --out chain.pgboss-rp
+  pg-boss resume-import --schema pgboss --in chain.pgboss-rp --mapping-out mapping.json
 `)
 }
 
@@ -192,7 +208,13 @@ function parseCliArgs () {
       backend: { type: 'string' },
       'dry-run': { type: 'boolean' },
       force: { type: 'boolean' },
-      fix: { type: 'boolean' }
+      fix: { type: 'boolean' },
+      out: { type: 'string' },
+      in: { type: 'string' },
+      seeds: { type: 'string' },
+      'seeds-file': { type: 'string' },
+      seed: { type: 'string', multiple: true },
+      'mapping-out': { type: 'string' }
     },
     allowPositionals: true
   })
@@ -212,6 +234,12 @@ function parseCliArgs () {
     dryRun: values['dry-run'],
     force: values.force,
     fix: values.fix,
+    out: values.out,
+    in: values.in,
+    seeds: values.seeds,
+    seedsFile: values['seeds-file'],
+    seed: values.seed ?? [],
+    mappingOut: values['mapping-out'],
     command: positionals[0],
     subCommand: positionals[1]
   }
@@ -805,6 +833,100 @@ async function cmdPlans (args: ReturnType<typeof parseCliArgs>): Promise<void> {
   }
 }
 
+function parseCliSeeds (args: ReturnType<typeof parseCliArgs>): resumePackage.ResumePackageRef[] {
+  const seeds: unknown[] = []
+
+  if (args.seedsFile) {
+    const parsed = JSON.parse(readFileSync(resolve(args.seedsFile), 'utf8'))
+    if (!Array.isArray(parsed)) {
+      throw new Error('--seeds-file must contain a JSON array of {"name","id"} objects or [name,id] pairs')
+    }
+    seeds.push(...parsed)
+  }
+
+  if (args.seeds) {
+    const parsed = JSON.parse(args.seeds)
+    if (!Array.isArray(parsed)) {
+      throw new Error('--seeds must be a JSON array of {"name","id"} objects or [name,id] pairs')
+    }
+    seeds.push(...parsed)
+  }
+
+  for (const entry of args.seed) {
+    const at = entry.indexOf(':')
+    if (at <= 0 || at === entry.length - 1) {
+      throw new Error(`invalid --seed "${entry}"; expected <queue-name>:<job-uuid>`)
+    }
+    seeds.push({ name: entry.slice(0, at), id: entry.slice(at + 1) })
+  }
+
+  if (seeds.length === 0) {
+    throw new Error('resume-export requires seed jobs via --seeds, --seeds-file, or repeatable --seed <queue>:<uuid>')
+  }
+
+  return seeds.map(seed => resumePackage.normalizeRef(seed, 'seed job'))
+}
+
+async function cmdResumeExport (args: ReturnType<typeof parseCliArgs>): Promise<void> {
+  const config = getConnectionConfig(args)
+  const schema = config.schema || plans.DEFAULT_SCHEMA
+
+  if (!args.out) {
+    throw new Error('resume-export requires --out <package-file>')
+  }
+
+  const seeds = parseCliSeeds(args)
+  const db = await createDb(config)
+
+  try {
+    const result = await resumePackage.exportResumePackage({ db, schema }, seeds, { file: args.out })
+    console.log(JSON.stringify({
+      command: 'resume-export',
+      packageId: result.packageId,
+      formatVersion: result.formatVersion,
+      file: result.file,
+      byteLength: result.byteLength,
+      jobCount: result.jobCount,
+      edgeCount: result.edgeCount,
+      queues: result.queues
+    }, null, 2))
+  } finally {
+    await db.close()
+  }
+}
+
+async function cmdResumeImport (args: ReturnType<typeof parseCliArgs>): Promise<void> {
+  const config = getConnectionConfig(args)
+  const schema = config.schema || plans.DEFAULT_SCHEMA
+
+  if (!args.in) {
+    throw new Error('resume-import requires --in <package-file>')
+  }
+
+  const db = await createDb(config)
+
+  try {
+    const result = await resumePackage.importResumePackage({ db, schema }, args.in)
+
+    if (args.mappingOut) {
+      writeFileSync(resolve(args.mappingOut), JSON.stringify(result.jobs, null, 2))
+    }
+
+    console.log(JSON.stringify({
+      command: 'resume-import',
+      packageId: result.packageId,
+      formatVersion: result.formatVersion,
+      jobCount: result.jobCount,
+      edgeCount: result.edgeCount,
+      queues: result.queues,
+      mappingFile: args.mappingOut ?? null,
+      jobs: result.jobs
+    }, null, 2))
+  } finally {
+    await db.close()
+  }
+}
+
 async function main (): Promise<void> {
   const args = parseCliArgs()
 
@@ -841,6 +963,16 @@ async function main (): Promise<void> {
 
       case 'reindex':
         await cmdReindex(args)
+        break
+
+      case 'resume-export':
+      case 'export-resume':
+        await cmdResumeExport(args)
+        break
+
+      case 'resume-import':
+      case 'import-resume':
+        await cmdResumeImport(args)
         break
 
       default:

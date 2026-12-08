@@ -16,6 +16,17 @@ import { trackActivity } from './activity.ts'
 import type * as types from './types.ts'
 import * as plans from './plans.ts'
 import DbDefault from './db.ts'
+import * as resumePackage from './resumePackage.ts'
+import type {
+  ExportResumePackageOptions,
+  ExportResumePackageRequest,
+  ExportResumePackageResult,
+  ImportResumePackageOptions,
+  ImportResumePackageRequest,
+  ImportResumePackageResult,
+  PackageSourceInput,
+  ResumePackageSeedInput,
+} from './resumePackage.ts'
 import type { JobSpyInterface } from './spy.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
@@ -630,6 +641,85 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
     return this.#manager.getDependents(name, id, options)
   }
 
+  /**
+   * Exports a portable binary "resume package" for the unfinished chains rooted
+   * at the given terminal jobs (`{ name, id }` queue-name/UUID refs). The export
+   * reads one committed snapshot, walks `job_dependency` closures in bounded
+   * batches, omits completed prerequisites and fails clearly on missing or
+   * cancelled/finally-failed chain jobs. The package is streamed to `options.file`
+   * / `options.path` / `options.output` (or buffered only when no destination is
+   * given), so a 12k-job / ~384 MiB package stays memory-bounded.
+   *
+   * Call forms:
+   *   boss.exportResumePackage([{ name, id }], { file: 'chain.pgboss-rp' })
+   *   boss.exportResumePackage({ jobs: [{ name, id }], file: 'chain.pgboss-rp' })
+   */
+  exportResumePackage (jobs: ResumePackageSeedInput[], options?: ExportResumePackageOptions): Promise<ExportResumePackageResult>
+  exportResumePackage (request: ExportResumePackageRequest): Promise<ExportResumePackageResult>
+  exportResumePackage (...args: unknown[]): Promise<ExportResumePackageResult> {
+    const { seeds, options } = resumePackage.normalizeExportCallArgs(args)
+    return resumePackage.exportResumePackage({ db: this.#db, schema: this.#config.schema }, seeds, options)
+  }
+
+  /** Alias for {@link PgBoss.exportResumePackage}. */
+  exportPackage (...args: unknown[]): Promise<ExportResumePackageResult> {
+    const { seeds, options } = resumePackage.normalizeExportCallArgs(args)
+    return resumePackage.exportResumePackage({ db: this.#db, schema: this.#config.schema }, seeds, options)
+  }
+
+  /**
+   * Imports a resume package (file path, Buffer/Uint8Array, or readable stream)
+   * into this instance's schema. The whole package is decoded and inserted in one
+   * transaction: a bad header, truncation or record-length error rolls back every
+   * insert, so workers never see any job from a rejected package and the same
+   * instance can immediately import a complete package. Included jobs get fresh
+   * target UUIDs (new execution attempts) while preserving source queue names,
+   * inputs, options and the remaining dependency edges; downstream jobs stay
+   * blocked until their imported parents complete. Returns the source
+   * queue-name/UUID -> target job identifier mapping.
+   *
+   * Call forms:
+   *   boss.importResumePackage('chain.pgboss-rp')
+   *   boss.importResumePackage(fs.createReadStream('chain.pgboss-rp'))
+   *   boss.importResumePackage({ file: 'chain.pgboss-rp' })
+   */
+  importResumePackage (source: PackageSourceInput, options?: ImportResumePackageOptions): Promise<ImportResumePackageResult>
+  importResumePackage (request: ImportResumePackageRequest): Promise<ImportResumePackageResult>
+  importResumePackage (...args: unknown[]): Promise<ImportResumePackageResult> {
+    const { source, options } = resumePackage.normalizeImportCallArgs(args)
+    return resumePackage.importResumePackage({ db: this.#db, schema: this.#config.schema }, source, options)
+  }
+
+  /** Alias for {@link PgBoss.importResumePackage}. */
+  importPackage (...args: unknown[]): Promise<ImportResumePackageResult> {
+    const { source, options } = resumePackage.normalizeImportCallArgs(args)
+    return resumePackage.importResumePackage({ db: this.#db, schema: this.#config.schema }, source, options)
+  }
+
+  /** Alias for {@link PgBoss.exportResumePackage} (chain-oriented naming). */
+  exportChain (...args: unknown[]): Promise<ExportResumePackageResult> {
+    const { seeds, options } = resumePackage.normalizeExportCallArgs(args)
+    return resumePackage.exportResumePackage({ db: this.#db, schema: this.#config.schema }, seeds, options)
+  }
+
+  /** Alias for {@link PgBoss.importResumePackage} (chain-oriented naming). */
+  importChain (...args: unknown[]): Promise<ImportResumePackageResult> {
+    const { source, options } = resumePackage.normalizeImportCallArgs(args)
+    return resumePackage.importResumePackage({ db: this.#db, schema: this.#config.schema }, source, options)
+  }
+
+  /** Alias for {@link PgBoss.exportResumePackage}. */
+  exportPortablePackage (...args: unknown[]): Promise<ExportResumePackageResult> {
+    const { seeds, options } = resumePackage.normalizeExportCallArgs(args)
+    return resumePackage.exportResumePackage({ db: this.#db, schema: this.#config.schema }, seeds, options)
+  }
+
+  /** Alias for {@link PgBoss.importResumePackage}. */
+  importPortablePackage (...args: unknown[]): Promise<ImportResumePackageResult> {
+    const { source, options } = resumePackage.normalizeImportCallArgs(args)
+    return resumePackage.importResumePackage({ db: this.#db, schema: this.#config.schema }, source, options)
+  }
+
   updateQueue (name: string, options?: types.UpdateQueueOptions): Promise<void> {
     return this.#manager.updateQueue(name, options)
   }
@@ -803,6 +893,11 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
     return rows
   }
 
+  /** The resolved PostgreSQL schema this instance operates on. */
+  get schema (): string {
+    return this.#config.schema
+  }
+
   getDb (): types.IDatabase {
     if (this.#db) {
       return this.#db
@@ -968,3 +1063,34 @@ export type {
   OriginMessage,
   TupleValue,
 } from './pgoutput.ts'
+
+// Portable binary resume packages: standalone engine entry points (also exposed
+// as PgBoss#exportResumePackage / PgBoss#importResumePackage). The context may
+// be a PgBoss instance, `{ db, schema }`, or a db adapter carrying a schema.
+export {
+  exportResumePackage,
+  importResumePackage,
+  normalizeRef as normalizeResumePackageRef,
+  normalizeExportCallArgs,
+  normalizeImportCallArgs,
+  ResumePackageError,
+  RESUME_PACKAGE_MAGIC,
+  RESUME_PACKAGE_FORMAT_VERSION,
+  RESUME_PACKAGE_HEADER_SIZE,
+} from './resumePackage.ts'
+export type {
+  ResumePackageContext,
+  ResumePackageErrorCode,
+  ResumePackageRef,
+  ResumePackageSeedInput,
+  ResumePackageJobOptions,
+  ResumePackageProgress,
+  ExportResumePackageOptions,
+  ExportResumePackageRequest,
+  ExportResumePackageResult,
+  ImportResumePackageOptions,
+  ImportResumePackageRequest,
+  ImportResumePackageResult,
+  ResumePackageMapping,
+  PackageSourceInput,
+} from './resumePackage.ts'
