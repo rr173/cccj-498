@@ -66,6 +66,7 @@ export default defineConfig({
           { text: 'Jobs', link: '/api/jobs' },
           { text: 'Scheduling', link: '/api/scheduling' },
           { text: 'PubSub', link: '/api/pubsub' },
+          { text: 'Replication', link: '/api/replication' },
           { text: 'Workers', link: '/api/workers' },
           { text: 'Testing', link: '/api/testing' },
           { text: 'Utils', link: '/api/utils' },

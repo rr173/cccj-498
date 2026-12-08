@@ -6400,3 +6400,36 @@ export function buildReindexCommands (schema: string, targets: { name: string }[
     ...targets.map(({ name }) => reindexIndex(schema, name))
   ]
 }
+
+// The ReplicationReceiver ledger: one row per source replication slot, holding the end LSN of the
+// last source transaction whose events are durably enqueued. It is what makes a replayed
+// transaction a no-op even after its jobs were worked and retention-deleted. The receiver creates
+// the table lazily, outside the migration system, so adopting it needs no schema version bump.
+// applied_lsn is numeric rather than pg_lsn so the table works on every backend pg-boss runs on.
+export function createReplicationSlotStateTable (schema: string): string {
+  return `
+    CREATE TABLE IF NOT EXISTS ${schema}.replication_slot_state (
+      name text PRIMARY KEY,
+      applied_lsn numeric NOT NULL,
+      updated_on timestamptz NOT NULL DEFAULT ${schema}.job_now()
+    )
+  `
+}
+
+export function getReplicationSlotState (schema: string): string {
+  return `SELECT applied_lsn FROM ${schema}.replication_slot_state WHERE name = $1`
+}
+
+// Written in the same transaction as the enqueue it records, so the two commit or roll back
+// together. The monotonic guard keeps a stale writer (a receiver whose in-memory high-water mark
+// predates work it actually landed) from moving the mark backwards.
+export function setReplicationSlotState (schema: string): string {
+  return `
+    INSERT INTO ${schema}.replication_slot_state AS state (name, applied_lsn)
+    VALUES ($1, $2)
+    ON CONFLICT (name) DO UPDATE SET
+      applied_lsn = EXCLUDED.applied_lsn,
+      updated_on = ${schema}.job_now()
+    WHERE state.applied_lsn < EXCLUDED.applied_lsn
+  `
+}

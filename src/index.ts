@@ -949,3 +949,22 @@ export type {
   BunSqlLike,
   BunReservedSqlLike,
 } from './adapters/index.ts'
+
+export { ReplicationReceiver, ReplicationError } from './replication.ts'
+export type { ReplicationReceiverOptions } from './replication.ts'
+
+export { decodeMessage as decodePgoutputMessage, PgoutputDecodeError, formatLsn, parseLsn } from './pgoutput.ts'
+export type {
+  PgoutputMessage,
+  BeginMessage,
+  CommitMessage,
+  RelationMessage,
+  RelationColumn,
+  InsertMessage,
+  UpdateMessage,
+  DeleteMessage,
+  TruncateMessage,
+  TypeMessage,
+  OriginMessage,
+  TupleValue,
+} from './pgoutput.ts'

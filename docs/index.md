@@ -86,6 +86,7 @@ This will likely cater the most to teams already familiar with the simplicity of
 * Queue storage policies to support a variety of rate limiting, debouncing, and concurrency use cases
 * Priority queues, dead letter queues with redrive, automatic retries with exponential backoff
 * Pub/sub API for fan-out queue relationships
+* Logical replication slot ingestion, turning an outbox table in another PostgreSQL into jobs
 * SQL support for non-Node.js runtimes for most operations
 * Serverless function compatible
 * [OpenTelemetry](/opentelemetry) traces and metrics
