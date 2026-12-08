@@ -1,0 +1,19 @@
+{
+  "name": "pg-boss-online-migration",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Online claim-ownership migration of live render jobs between two independent pg-boss PostgreSQL queues",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "stress": "tsx scripts/stress.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.17",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.12"
+  }
+}
